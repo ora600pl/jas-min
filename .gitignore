@@ -25,7 +25,7 @@
 
 # JAS-MIN generated analysis and local test-run artifacts
 .jasmin/
-/wydania/
+wydania/
 /test_runs/
 /jasmin/
 /report_for_ai.toon

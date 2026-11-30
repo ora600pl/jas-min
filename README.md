@@ -20,11 +20,11 @@ JAS-MIN is a Rust command-line tool for mining Oracle AWR and STATSPACK performa
 
 The tool can also send a compact `ReportForAI` representation to supported AI providers and convert the resulting Markdown analysis to linked HTML.
 
-## JAS-MIN Companion for Codex
+## JAS-MIN Companion
 
-Use the [Companion plugin](plugins/jasmin-companion/README.md) to keep evidence charts, baseline comparisons, SQL tables, and mechanism diagrams beside your investigation in Codex. Supports local JAS-MIN MCP data, a synthetic demo, and text or native voice conversations.
+Use Companion in Codex or Claude Code to discuss a performance problem alongside its measurements. Move between audit chapters, correct a conclusion and reopen the discussion after a server restart. The MCP server saves checkpoints in the audit workspace.
 
-[Installation and usage guide](plugins/jasmin-companion/README.md#install-the-plugin)
+For a client report, arrange the findings in reading order, link them to instance-specific SQL and charts, and review the HTML. On an explicit release request, Companion supplies an offline ZIP with `raport.html` and its `wykresy/` assets. [Install Companion](plugins/jasmin-companion/README.md) · [Guide to auditing and publishing a client report](docs/guided-audit.md)
 
 ## Learn the regression models — ONE MORE QUERY
 
@@ -1030,12 +1030,5 @@ a durable fix. Updating a member finding requires reviewing its issue summary
 again. Classic APIs and the local reviewer use the same validated decision
 metadata and renderer. See [issue authoring and migration](docs/report-issues.md)
 for required fields, legacy compatibility and export validation.
-
-Companion can now guide an audit chapter by chapter, retaining explanations,
-open questions, evidence and corrected conclusions outside its display history.
-An explicit final report request opens the authoring stage; linked reader briefs
-and a reviewed preview lead to publication without weakening evidence coverage.
-See [guided audits and readable reports](docs/guided-audit.md) for checkpoints,
-continuation, the two neutral acceptance examples and rollout instructions.
 
 - [Scan and row-continuation reasoning](docs/mcp-server.md#scan-and-row-continuation-reasoning-2026-09-132): AI hypotheses from existing gradients, degradation and SQL costs; optional confirmation evidence.

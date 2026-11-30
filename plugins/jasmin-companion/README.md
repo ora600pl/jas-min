@@ -81,7 +81,7 @@ Metric names come from `list_available_metrics`. Use the exact returned name: so
 - `companion_query` collects evidence and renders load summaries, metric/wait/SQL timelines, SQL text, comparison tables and `full_gradients` regression results.
 - `companion_set_language` switches between `pl` and `en` while preserving evidence, selection and history. The interface and automatic chart captions switch immediately. Codex translates any pending authored descriptions through the same tool; translations are cached per view. No external translation service or API key is used. New authored boards and notes receive the dialogue language directly. For example: “Przejdźmy na polski” or “Let’s continue in English.”
 - `companion_present` composes up to six related charts, tables, or mechanism cards. Each custom panel includes its source and an explicit `measured`, `hypothesis`, or `explanation` label. See the [presentation schema and example](skills/jasmin-companion/references/presentations.md).
-- An active presentation stays visible while further queries collect evidence. `display:false` also prevents a query from changing an ordinary evidence view.
+- An active presentation stays visible while further queries collect evidence. Use `display:false` to keep an ordinary evidence view on screen as well. For a result saved in history, the visible title can contribute a SQL ID or wait to the discussion register. Open the view to include the rows it displays, or expand **Technical evidence · raw data** to include names in the source.
 - Use the chart's time-window selector to inspect the peak. Select a point or SQL row, then ask Codex to investigate that selection. `companion_context` supplies the selected snapshot, SQL, and instance when available. Clicking does not send a chat message by itself.
 - **Earlier views** restores previous charts and notes. Raw data is available in a collapsed technical section rather than replacing the main analytical view.
 
@@ -95,7 +95,7 @@ Click a chapter at the top of the panel to reopen its explanations and the views
 
 `companion_record_brief` saves the question, explanation, conclusion, evidence boundary, next step and exact evidence references in the upstream analysis. Reusing a brief ID preserves its corrections as revisions. An optional `view_id` attaches a copy of the evidence board. These records are independent of the panel's 20-view display cache. The core validates evidence references; a custom chart's free-text source label alone is not proof of provenance.
 
-Only an explicit request to produce the final report permits `companion_authorize_report`. Finishing chapters, exporting the audit and saying “next” do not authorize a report. The request is recorded as provenance; the tool cannot independently authenticate what the user said. The report still requires the existing evidence coverage and finalization checks. A changed brief or chapter transition revokes the authorization. The report writer uses the same analysis identity and saved explanations, keeping the full technical evidence alongside the reader-facing narrative.
+For an offline deliverable with an editable outline, use the [client report workflow](#problem-oriented-client-reports). For the classic technical report, `companion_authorize_report` records the user's explicit request against the current discussion revision. A changed brief or chapter transition revokes that authorization. The classic writer uses the saved explanations and its evidence coverage, review and finalization checks.
 
 The audit tools are:
 
@@ -106,10 +106,12 @@ The audit tools are:
 | `companion_record_brief` | Save an explanation or correction with evidence references |
 | `companion_advance_audit` | Move to or revisit a chapter |
 | `companion_record_discussed_entities` | Retain SQL IDs and exact wait names from the conversation for their source project |
-| `companion_authorize_report` | Record the user's explicit final-report request |
+| `companion_authorize_report` | Record the user's explicit request for the classic technical report |
+| `companion_list_saved_audits` | List the saved audits in the connected core's workspace |
+| `companion_resume_saved_audit` | Resume the latest checkpoint by audit ID, or branch by selecting an earlier revision |
 | `companion_export_audit` | Return a checkpoint for saving to a local artifact |
 | `companion_resume_audit` | Reconnect to an existing analysis on the running server |
-| `companion_restore_audit` | Restore a saved checkpoint after server restart |
+| `companion_restore_audit` | Import a portable checkpoint returned by `companion_export_audit` |
 
 ### Problem-oriented client reports
 
@@ -121,7 +123,7 @@ Companion records the SQL IDs and Oracle wait events displayed in a guided audit
 
 Use the opening DB Time and DB CPU gradient evidence to explain where the audit's initial hypotheses came from. Ground SQL recommendations in a measured example tied to its statement text or execution plan and specify how to measure the effect. Omit boilerplate when evidence is unavailable.
 
-The panel shows the saved chapters in reading order, and the arrows move them within the plan. **Prepare preview** or `companion_preview_client_report` opens access to the client view for that revision. Click a title to read its chapter or follow a source chart. The tool returns `panel_preview_url` and the entry file on the MCP host. `companion_publish_client_report` issues the reviewed edition upon an explicit request for the final report.
+The panel shows the saved chapters in reading order, and the arrows move them within the plan. **Prepare preview** or `companion_preview_client_report` opens the client view for that revision. Follow its source links and review the full SQL text visible on the detail pages. After an explicit request for the final report, `companion_publish_client_report` issues that edition. Choose **Download ZIP**, extract the archive and open `raport.html` with the sibling `wykresy/` directory.
 
 The default guided audit writes its first private checkpoint when a project is selected.
 Recording or correcting a brief and moving the active discussion to another chapter each

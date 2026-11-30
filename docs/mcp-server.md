@@ -65,7 +65,11 @@ Selecting a project in Companion starts a general guided audit. The core saves
 the initial discussion, each recorded or corrected brief, and each discussion
 chapter transition under `.jasmin/audits/<audit_id>/` in its working directory.
 Set `JASMIN_AUDIT_WORKSPACE` to an existing private directory to select a
-different location. Browsing an earlier chapter leaves the current checkpoint
+different location. A new MCP process first loads its configured captures and
+starts with an empty set of live analyses. When Companion connects, it calls
+`list_saved_audits`. The core checks the latest numbered snapshot in each audit
+directory and returns its summary. Selecting **Resume** loads the saved discussion
+and referenced evidence for that audit. Browsing an earlier chapter leaves the current checkpoint
 intact. The save receipt includes the revision and the path to its JSON file.
 Keep the sibling `objects/` directory with the numbered files. It contains the
 discussion state and evidence referenced by those revisions.
@@ -84,16 +88,28 @@ normal resume.
 
 Use `save_client_report_plan` on a general guided audit to checkpoint the
 ordered problems, public narrative, source brief revisions and selected
-measurements. A chapter can draw on several discussion topics. Choose a
+measurements. A chapter can draw on several discussion topics. Set
+`limitation` or `success_metric` to an empty string when the corresponding
+section adds nothing. The plan still requires both keys, an owner and a next step. Choose a
 measured board table by brief revision and panel index to retain its headers,
 units and source scope. SQL measurements can compare the matched CPU and
 elapsed sample, list individual intervals or describe a family selected by
-module prefix and captured SQL text. A family source shows which statements
+module prefix and captured SQL text. Set `include_gets: true` on `sql_summary`
+to add logical reads and per-execution costs for intervals with equal positive
+execution counts on all three TOP lists. A family source shows which statements
 contributed to its totals and which had comparable execution counters.
 Use `sql_excerpt` to select literal passages of captured SQL by instance
-and SQL_ID. Include the behavior, scaling condition and verification step.
-The source page preserves exact text and character positions and links back
-to the chapter. Quoted code is read from the capture when the preview is built.
+and SQL_ID. Explain behavior in `meaning` and the growth in work in `scaling`.
+An optional `recommendation` supplies a verbatim `before` fragment, a proposed
+`after` expression, its rationale and its assumptions. The source page shows
+the positions of the selected passages, the full SQL when available and a link
+back to the chapter.
+
+`record_discussed_entities` records SQL IDs and Oracle wait events per project.
+Direct callers pass explicit conversational mentions in `sql_ids` and
+`wait_events`. For displayed boards, current Companion submits the text for
+catalog matching and uses `panel_wait_events` for event-specific columns.
+Repeated mentions share one register entry for that instance.
 
 `preview_client_report` returns an offline `raport.html` and sources under
 `wykresy/`. Open the entry file or the preview link in Companion. Source links
@@ -102,8 +118,12 @@ is corrected, use `get_client_report_plan` to inspect affected chapters,
 review their public text and save the current source revisions. Report plans
 survive a restart with the original audit workspace and captures.
 
-Use `publish_client_report` with the reviewed preview ID and the user's
-explicit release request to issue its frozen files as a ZIP.
+Use `publish_client_report` with the reviewed `preview_id` and the user's
+explicit release request. A change to the plan, its cited brief revisions, the
+discussion register or the basis of the opening gradients requires a fresh
+preview before publication. The receipt identifies
+`wydania/<content_sha256>/raport.zip` and its `zip_sha256`. The archive opens
+offline from `raport.html`, with linked sources and assets under `wykresy/`.
 
 ### Durable row-lock pilot
 
@@ -480,20 +500,19 @@ curl -i -X DELETE http://127.0.0.1:4242/mcp \
 
 ### Transport session versus analysis session
 
-`Mcp-Session-Id`, `project_id`, and `analysis_id` are deliberately different identifiers.
+The transport, project, live analysis and saved audit have separate identifiers.
 
 | Identifier | Created by | Scope | Lifetime |
 |---|---|---|---|
 | `Mcp-Session-Id` | MCP Streamable HTTP transport | Protocol negotiation and HTTP transport state. | Until HTTP `DELETE`, transport expiry, or process exit. |
 | `project_id` | JAS-MIN startup registry | Routes evidence to one immutable parsed collection. | Until JAS-MIN exits. |
 | `analysis_id` | `start_performance_analysis` | Evidence, guidance references, report configuration, findings, assessments, and revisions. | Until JAS-MIN exits. |
+| `audit_id` | Creation of a durable guided audit | Named audit in the configured workspace, including saved briefs, evidence and report plan. | Across server restarts while the workspace and source captures are retained. |
 
-Deleting an MCP transport session does not currently delete its JAS-MIN
-analysis. Analysis sessions are process-local, have no persistence, and are not
-restored after restart. Because the runtime is shared, an `analysis_id` can be
-used from another valid local MCP transport session while the process is still
-running. Treat both identifiers as sensitive local handles, not as
-authentication credentials.
+Closing an MCP transport session leaves the live analysis available to other
+valid local transports until the server exits. After a restart, resume a
+durable audit by its `audit_id` and use the `analysis_id` returned by
+`resume_saved_audit`. Treat these identifiers as sensitive local handles.
 
 ## Server capabilities and onboarding
 
@@ -1487,8 +1506,9 @@ Match the client's JSON-RPC identifier with `rpc_id` in the terminal:
 - `ABORTED` means execution left the normal call path before a result was
   produced.
 
-Keep the server process running while investigating an active `analysis_id`.
-Analysis state is in memory and is lost on restart.
+After a restart the old `analysis_id` expires. For a saved guided audit,
+reconnect to the original workspace, call `list_saved_audits`, then
+`resume_saved_audit` with the stable audit ID. Continue with the new handle.
 
 ### AIX CPU statistics disagree with an earlier report
 

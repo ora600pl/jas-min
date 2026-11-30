@@ -4,7 +4,7 @@ use super::super::AnalysisRuntime;
 use super::{invalid, Selection, ToolResult};
 use crate::awr::{AWRSCollection, WaitEvents};
 use crate::measurements::{db_load_rate, timestamp, DbLoadMetric};
-use crate::report::classic::SqlChartWindow;
+use crate::report::classic::{measured_wait_events, SqlChartWindow};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -283,7 +283,9 @@ fn cpu_figure(html: &str, collection: &AWRSCollection, axis: &[Value]) -> Option
             continue;
         }
         for (trace, metric) in [(&time, DbLoadMetric::DbTime), (&cpu, DbLoadMetric::DbCpu)] {
-            if !safe_trace(trace, "cpu", axis, None)
+            if trace["type"] != "scatter"
+                || trace["x"].as_array().is_none_or(|x| x != axis)
+                || !safe_trace(trace, "cpu", axis, None)
                 || !matches_series(
                     trace,
                     collection
@@ -303,19 +305,6 @@ fn cpu_figure(html: &str, collection: &AWRSCollection, axis: &[Value]) -> Option
     None
 }
 
-fn captured_figure(html: &str, axis: &[Value], sql: Option<&str>) -> Option<(Value, bool)> {
-    let id = sql.unwrap_or(EVENT);
-    // Classic SQL cards without attached SQL text are plain Plotly documents.
-    let bare_sql = sql.is_some() && !html.contains("<h2");
-    if !bare_sql && !html.contains(&format!(">{id}</h2>")) {
-        return None;
-    }
-    let (figure, _) = decode(payloads(html).next()?)?;
-    let kind = if sql.is_some() { "sql" } else { "wait" };
-    let figure = public_figure(figure, kind, axis, sql.is_none().then_some(EVENT))?;
-    Some((figure, bare_sql))
-}
-
 fn public_figure(
     mut figure: Value,
     kind: &str,
@@ -333,41 +322,6 @@ fn public_figure(
     let data = figure["data"].take();
     let layout = figure["layout"].take();
     Some(json!({"data": data, "layout": layout}))
-}
-
-fn native_figure(
-    html: &str,
-    collection: &AWRSCollection,
-    axis: &[Value],
-    sql: Option<&str>,
-) -> Option<Value> {
-    let (figure, bare_sql) = captured_figure(html, axis, sql)?;
-    let traces = figure["data"].as_array()?;
-    let agrees = if let Some(id) = sql {
-        let measured = traces.iter().find(|t| t["name"] == "(s) CPU Time")?;
-        if bare_sql && !measured["y"].as_array()?.iter().any(Value::is_number) {
-            return None;
-        }
-        matches_series(
-            measured,
-            collection
-                .awrs
-                .iter()
-                .map(|a| a.sql_cpu_time.get(id).map(|r| r.cpu_time_exec_s)),
-        )
-    } else {
-        let measured = traces.iter().find(|t| t["name"] == "Total Wait Time (s)")?;
-        matches_series(
-            measured,
-            collection.awrs.iter().map(|a| {
-                a.foreground_wait_events
-                    .iter()
-                    .find(|e| e.event == EVENT)
-                    .map(|e| e.total_wait_time_s)
-            }),
-        )
-    };
-    agrees.then_some(figure)
 }
 
 fn read_source(directory: &Path, name: &str) -> Option<String> {
@@ -413,35 +367,44 @@ fn original_directory(
 
 // An archived SQL figure must have the complete set of measured series for this instance.
 // Preserving nulls in the comparison also rejects mismatched TOP section coverage.
+fn archived_sql_figure(directory: &Path, sql_id: &str, measured: &plotly::Plot) -> Option<Value> {
+    let html = read_source(directory, &format!("sqlid/sqlid_{sql_id}.html"))?;
+    // Classic SQL cards without attached SQL text are plain Plotly documents.
+    if html.contains("<h2") && !html.contains(&format!(">{sql_id}</h2>")) {
+        return None;
+    }
+    let (figure, _) = decode(payloads(&html).next()?)?;
+    let expected = json!(measured.data());
+    let traces = expected.as_array()?;
+    let axis = traces.first()?["x"].as_array()?;
+    let figure = public_figure(figure, "sql", axis, None)?;
+    let archived = figure["data"].as_array()?;
+    if archived.len() != traces.len()
+        || !archived.iter().zip(traces).all(|(source, reference)| {
+            source["name"] == reference["name"]
+                && source["type"] == reference["type"]
+                && source["x"] == reference["x"]
+                && source["y"] == reference["y"]
+        })
+    {
+        return None;
+    }
+    Some(figure)
+}
+
 fn client_sql_figure(
     window: &SqlChartWindow<'_>,
     sql_id: &str,
     directory: Option<&Path>,
 ) -> Option<(&'static str, Value)> {
-    let plot = window.measured_plot(sql_id)?;
-    let expected = json!({"data": plot.data(), "layout": plot.layout()});
-    let original = directory.and_then(|directory| {
-        let html = read_source(directory, &format!("sqlid/sqlid_{sql_id}.html"))?;
-        let traces = expected["data"].as_array()?;
-        let axis = traces.first()?["x"].as_array()?;
-        let (figure, _) = captured_figure(&html, axis, Some(sql_id))?;
-        let archived = figure["data"].as_array()?;
-        if archived.len() != traces.len()
-            || !archived.iter().zip(traces).all(|(source, reference)| {
-                source["name"] == reference["name"]
-                    && source["type"] == reference["type"]
-                    && source["x"] == reference["x"]
-                    && source["y"] == reference["y"]
-            })
-        {
-            return None;
-        }
-        Some(figure)
-    });
-    Some(match original {
-        Some(figure) => ("sql", figure),
-        None => ("sql_awr", expected),
-    })
+    let measured = window.measured_plot(sql_id)?;
+    if let Some(figure) = directory.and_then(|root| archived_sql_figure(root, sql_id, &measured)) {
+        return Some(("sql", figure));
+    }
+    Some((
+        "sql_awr",
+        json!({"data": measured.data(), "layout": measured.layout()}),
+    ))
 }
 
 pub(super) fn client_sql_charts(
@@ -555,9 +518,11 @@ fn wait_figure(
     let (figure, _) = decode(payloads(html).next()?)?;
     let traces = figure["data"].as_array()?;
     let series = |name: &str| {
-        traces
+        let mut series = traces
             .iter()
-            .find(|t| t["type"] == "scatter" && t["name"] == name)
+            .filter(|t| t["type"] == "scatter" && t["name"] == name);
+        let first = series.next()?;
+        series.next().is_none().then_some(first)
     };
     let total = series("Total Wait Time (s)")?;
     let counts = series("Wait Count")?;
@@ -572,12 +537,9 @@ fn wait_figure(
     let rows: Vec<_> = collection.awrs[range.clone()]
         .iter()
         .map(|snap| {
-            let events = if foreground {
-                &snap.foreground_wait_events
-            } else {
-                &snap.background_wait_events
-            };
-            events.iter().find(|r| r.event == event)
+            measured_wait_events(snap, foreground)
+                .iter()
+                .find(|r| r.event == event)
         })
         .collect();
     if rows.iter().all(Option::is_none)
@@ -724,12 +686,17 @@ pub(super) fn collect(
         let cpu =
             read_source(root, "jasmin_main.html").and_then(|s| cpu_figure(&s, collection, &axis));
         add("cpu", format!("cpu-chart-{node}.html"), None, cpu);
+        if selected_sql_ids.is_empty() {
+            continue;
+        }
+        let window = SqlChartWindow::new(snapshots.iter());
         for (slot, id) in selected_sql_ids.iter().enumerate() {
             if id.len() != 13 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return Err(invalid("Invalid client SQL chart selection."));
             }
-            let figure = read_source(root, &format!("sqlid/sqlid_{id}.html"))
-                .and_then(|s| native_figure(&s, collection, &axis, Some(id)));
+            let figure = window
+                .measured_plot(id)
+                .and_then(|measured| archived_sql_figure(root, id, &measured));
             add(
                 "sql",
                 format!("sql-chart-{node}-{}.html", slot + 1),
@@ -772,12 +739,18 @@ mod tests {
     fn copies_real_figure_only_after_scope_and_values_match() {
         let data = snapshots();
         let axis = vec![json!("01-Jan-26 09:00:00 (42)")];
-        let plot = json!({"data":[{"type":"scatter","name":"Total Wait Time (s)","x":axis,"y":[72.5],"xaxis":"x1","yaxis":"y2","marker":{"opacity":0.5}}],"layout":{"height":700,"yaxis2":{"title":{"text":"Total Wait (s)"}}},"config":{},"frames":null});
-        let from = |v: &Value| native_figure(&document(EVENT, v), &data, &axis, None);
+        let plot = json!({"data":[{"type":"scatter","name":"Total Wait Time (s)","x":axis,"y":[72.5],"xaxis":"x1","yaxis":"y2","marker":{"opacity":0.5}},{"type":"scatter","name":"Wait Count","x":axis,"y":[0]}],"layout":{"height":700,"yaxis2":{"title":{"text":"Total Wait (s)"}}},"config":{},"frames":null});
+        let from =
+            |v: &Value| wait_figure(&document(EVENT, v), EVENT, true, &data, &axis).map(|(p, _)| p);
         let result = from(&plot).unwrap();
         assert_eq!(result["data"], plot["data"]);
         assert_eq!(result["layout"], plot["layout"]);
         assert!(!result.to_string().contains("Private working note"));
+        let mut repeated = plot.clone();
+        let mut trace = repeated["data"][0].clone();
+        trace["y"] = json!([7.25]);
+        repeated["data"].as_array_mut().unwrap().push(trace);
+        assert!(from(&repeated).is_none());
         let mut wrong = plot.clone();
         wrong["data"][0]["y"] = json!([7.25]);
         assert!(from(&wrong).is_none());
@@ -790,36 +763,6 @@ mod tests {
         wrong = plot;
         wrong["data"][0]["customdata"] = json!(["Private working note"]);
         assert!(from(&wrong).is_none());
-    }
-
-    #[test]
-    fn classic_sql_card_without_text_heading_is_bound_to_the_matching_cpu_series() {
-        let mut collection = snapshots();
-        let id = "000000000000a";
-        collection.awrs[0].sql_cpu_time.insert(
-            id.into(),
-            crate::awr::SQLCPUTime {
-                sql_id: id.into(),
-                cpu_time_exec_s: 4.0,
-                ..Default::default()
-            },
-        );
-        let axis = vec![json!("01-Jan-26 09:00:00 (42)")];
-        let plot = json!({"data":[{"type":"scatter","name":"(s) CPU Time","x":axis,"y":[4.0]}],"layout":{"height":800}});
-        let bare = format!("<script>Plotly.newPlot(graph_div, {plot});</script>");
-        assert!(native_figure(&bare, &collection, &axis, Some(id)).is_some());
-        assert!(native_figure(&bare, &collection, &axis, Some("000000000000b")).is_none());
-        let mut no_samples = plot;
-        no_samples["data"][0]["y"] = json!([null]);
-        let empty = format!("<script>Plotly.newPlot(graph_div, {no_samples});</script>");
-        assert!(native_figure(&empty, &collection, &axis, Some("000000000000b")).is_none());
-        assert!(native_figure(
-            &format!("<h2>another statement</h2>{bare}"),
-            &collection,
-            &axis,
-            Some(id)
-        )
-        .is_none());
     }
 
     #[test]
@@ -882,6 +825,20 @@ mod tests {
                 ..Default::default()
             },
         );
+        gap.sql_elapsed_time.clone_from(&first.sql_elapsed_time);
+        gap.sql_cpu_time.clone_from(&first.sql_cpu_time);
+        gap.sql_io_time.clone_from(&first.sql_io_time);
+        gap.sql_gets.clone_from(&first.sql_gets);
+        gap.sql_reads.clone_from(&last.sql_reads);
+        for section in [
+            "sql_elapsed_time",
+            "sql_cpu_time",
+            "sql_io_time",
+            "sql_gets",
+            "sql_reads",
+        ] {
+            gap.data_availability.insert(section.into(), false);
+        }
         data.awrs.extend([gap, last]);
         let window = SqlChartWindow::new(data.awrs.iter());
         assert!(client_sql_figure(&window, "000000000000b", None).is_none());
@@ -923,9 +880,19 @@ mod tests {
         let (kind, original) = client_sql_figure(&window, id, Some(folder.path())).unwrap();
         assert_eq!(kind, "sql");
         assert_eq!(original["data"], rebuilt["data"]);
+        let measured = window.measured_plot(id).unwrap();
+        assert_eq!(
+            archived_sql_figure(folder.path(), id, &measured).as_ref(),
+            Some(&original)
+        );
+        fs::write(&file, document("another statement", &original)).unwrap();
+        assert!(archived_sql_figure(folder.path(), id, &measured).is_none());
         let mut different = original;
+        // The CPU series still matches. A mismatch in buffer gets alone rules
+        // out the archived chart for both the combined and general reports.
         different["data"][0]["y"][0] = json!(99.0);
         fs::write(&file, document(id, &different)).unwrap();
+        assert!(archived_sql_figure(folder.path(), id, &measured).is_none());
         assert_eq!(
             client_sql_figure(&window, id, Some(folder.path())),
             Some(("sql_awr", rebuilt))
@@ -997,7 +964,92 @@ mod tests {
                 }
             }
             assert!(wait_figure(&html, name, is_fg, &other_buckets, &axis).is_none());
+            let section = if is_fg {
+                "foreground_wait_events"
+            } else {
+                "background_wait_events"
+            };
+            let mut scoped = data.clone();
+            scoped.awrs[0].foreground_wait_events = scoped.awrs[1].foreground_wait_events.clone();
+            scoped.awrs[0].background_wait_events = scoped.awrs[1].background_wait_events.clone();
+            scoped.awrs[0]
+                .data_availability
+                .insert(section.into(), false);
+            crate::report::classic::generate_events_plotfiles(
+                &scoped.awrs,
+                &BTreeMap::from([(name.to_owned(), 1)]),
+                is_fg,
+                &(41, 43),
+                path.to_str().unwrap(),
+            );
+            let scoped_html = read_source(path, &file).unwrap();
+            let (gapped, range) = wait_figure(&scoped_html, name, is_fg, &scoped, &axis).unwrap();
+            assert_eq!(range, 0..2);
+            assert_eq!(gapped["data"][1]["y"], json!([null, 22.5]));
+            scoped.awrs[1]
+                .data_availability
+                .insert(section.into(), false);
+            assert!(wait_figure(&html, name, is_fg, &scoped, &axis).is_none());
         }
+    }
+
+    #[test]
+    fn heatmaps_preserve_late_buckets_and_only_show_their_own_events_samples() {
+        let mut data = snapshots();
+        let sample = |name: &str, buckets: &[(&str, f32)]| WaitEvents {
+            event: name.into(),
+            waitevent_histogram_ms: buckets.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            ..Default::default()
+        };
+        let first = &mut data.awrs[0];
+        first.snap_info.end_snap_id = 43;
+        first.foreground_wait_events = vec![
+            sample("event one", &[]),
+            sample("event two", &[("<1ms", 100.0)]),
+        ];
+        let mut later = first.clone();
+        later.snap_info.begin_snap_id = 43;
+        later.snap_info.end_snap_id = 44;
+        later.snap_info.begin_snap_time = "01-Jan-26 10:00:00".into();
+        later.foreground_wait_events = vec![
+            sample("event one", &[(">=8ms", 100.0)]),
+            sample("event two", &[("<1ms", 30.0), (">=8ms", 70.0)]),
+        ];
+        data.awrs.push(later);
+        let path = tempfile::tempdir().unwrap();
+        fs::create_dir(path.path().join("fg")).unwrap();
+        crate::report::classic::generate_events_plotfiles(
+            &data.awrs,
+            &BTreeMap::from([("event one".into(), 1), ("event two".into(), 1)]),
+            true,
+            &(42, 44),
+            path.path().to_str().unwrap(),
+        );
+        let axis = [
+            json!("01-Jan-26 09:00:00 (42)"),
+            json!("01-Jan-26 10:00:00 (43)"),
+        ];
+        let figure = |event: &str| {
+            let name = crate::tools::get_safe_filename(event.into(), "fg".into());
+            let html = read_source(path.path(), &name).unwrap();
+            wait_figure(&html, event, true, &data, &axis).unwrap().0
+        };
+        let one = figure("event one");
+        let two = figure("event two");
+        assert_eq!(one["data"][0]["y"], json!([">=8ms"]));
+        assert_eq!(one["data"][0]["z"], json!([[null, 100.0]]));
+        assert_eq!(two["data"][0]["y"], json!(["<1ms", ">=8ms"]));
+        assert_eq!(two["data"][0]["z"], json!([[100.0, 30.0], [null, 70.0]]));
+        let shared_color = |f: &Value| {
+            f["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["type"] == "histogram" && t["name"] == ">=8ms")
+                .unwrap()["marker"]["color"]
+                .clone()
+        };
+        assert_eq!(shared_color(&one), shared_color(&two));
     }
 
     #[test]
@@ -1009,6 +1061,9 @@ mod tests {
         let published = cpu_figure(&document("dashboard", &plot), &a, &axis).unwrap();
         assert_eq!(published["data"], json!([trace(DB_TIME), trace(DB_CPU)]));
         assert!(!published.to_string().contains("Private working note"));
+        let mut no_axis = plot;
+        no_axis["data"][1].as_object_mut().unwrap().remove("x");
+        assert!(cpu_figure(&document("dashboard", &no_axis), &a, &axis).is_none());
     }
 
     #[test]

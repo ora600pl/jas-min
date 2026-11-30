@@ -681,6 +681,8 @@ pub(super) struct AuditCheckpoint {
     report_tables: BTreeMap<String, ReportTable>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     discussed_entities: discussed_entities::Inventory,
+    #[serde(default)]
+    discussion_register_version: u8,
     audit: AuditState,
 }
 // JavaScript transports normalize 3600.0 to 3600. Compare exact decimal values,
@@ -763,6 +765,7 @@ impl AnalysisRuntime {
             assessments: s.assessments.clone(),
             report_tables: s.report_tables.clone(),
             discussed_entities: s.discussed_entities.clone(),
+            discussion_register_version: discussed_entities::REGISTER_VERSION,
             audit,
         })
     }
@@ -824,6 +827,12 @@ impl AnalysisRuntime {
             return Err(tool_error(
                 "CHECKPOINT_VERSION",
                 "Checkpoint requires the same analysis schema",
+            ));
+        }
+        if saved.discussion_register_version > discussed_entities::REGISTER_VERSION {
+            return Err(tool_error(
+                "CHECKPOINT_VERSION",
+                "This checkpoint uses a newer discussion register. Update JAS-MIN to restore it.",
             ));
         }
         let projects = self.selected_project_ids(&json!({"project_ids":saved.project_ids}))?;
@@ -1112,6 +1121,12 @@ impl AnalysisRuntime {
             }
             discussed_entities::validate_inventory(&saved.discussed_entities, &s.project_ids)?;
             s.discussed_entities = saved.discussed_entities;
+            if saved.discussion_register_version == 0 {
+                discussed_entities::migrate_legacy_register(
+                    &mut s.discussed_entities,
+                    &self.projects,
+                );
+            }
             let mut audit = saved.audit;
             if !retain_review {
                 audit.authorization = None;

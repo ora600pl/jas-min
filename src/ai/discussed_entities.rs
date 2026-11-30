@@ -24,6 +24,28 @@ fn valid_wait(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
 }
 
+// Older boards used "Wait" for both an Oracle wait and a reader's expectation.
+// For names without source metadata, only discard clear multiword sentences.
+fn looks_like_sentence(name: &str) -> bool {
+    name.ends_with(['.', '!', '?']) && name.split_whitespace().nth(1).is_some()
+}
+
+pub(super) const REGISTER_VERSION: u8 = 1;
+
+pub(super) fn migrate_legacy_register(
+    inventory: &mut Inventory,
+    projects: &BTreeMap<String, Arc<ProjectData>>,
+) {
+    for (id, (_, waits)) in inventory.iter_mut() {
+        let catalog = projects[id].entity_catalog();
+        waits.retain(|label| {
+            let name = catalog.wait_name(label);
+            !looks_like_sentence(name) || catalog.has_wait(name)
+        });
+    }
+    inventory.retain(|_, (ids, waits)| !ids.is_empty() || !waits.is_empty());
+}
+
 pub(super) fn validate_inventory(inventory: &Inventory, projects: &[String]) -> Result<(), Value> {
     if inventory.iter().any(|(project, (sql, waits))| {
         !projects.contains(project)
@@ -151,6 +173,15 @@ fn bounded(text: &str, start: usize, end: usize) -> bool {
         && !text[end..].chars().next().is_some_and(word_part)
 }
 impl Catalog {
+    fn has_wait(&self, name: &str) -> bool {
+        self.waits.contains_key(&name.to_ascii_lowercase())
+    }
+
+    fn panel_wait<'a>(&'a self, label: &'a str) -> Option<&'a str> {
+        let name = self.wait_name(label);
+        (inferred_wait(name) && (!looks_like_sentence(name) || self.has_wait(name))).then_some(name)
+    }
+
     // A board may append a foreground/background marker to a wait label. Look up the
     // complete name first so that a genuine collected event remains distinct.
     fn wait_name<'a>(&'a self, label: &'a str) -> &'a str {
@@ -359,15 +390,17 @@ impl Collector<'_> {
                                             .as_str()
                                             .or_else(|| col["label"].as_str())
                                             .unwrap_or_default()
-                                            .to_ascii_lowercase();
-                                        let field = match name.trim() {
-                                            "sql_id" | "sql id" => "sql_id",
-                                            "event"
-                                            | "event name"
+                                            .trim()
+                                            .to_ascii_lowercase()
+                                            .replace('_', " ");
+                                        let field = match name.as_str() {
+                                            "sql id" | "sqlid" => "sql_id",
+                                            "wait name"
+                                            | "wait event name"
                                             | "wait event"
-                                            | "wait_event"
+                                            | "leading wait"
                                             | "zdarzenie oczekiwania"
-                                            | "zdarzenie" => "event_name",
+                                            | "nazwa oczekiwania" => "event_name",
                                             _ => continue,
                                         };
                                         if let Some(text) =
@@ -390,11 +423,9 @@ impl Collector<'_> {
                             }
                         }
                         "wait_event" | "event_name" => {
-                            if let Some(name) = v
-                                .as_str()
-                                .map(|label| self.projects[id].entity_catalog().wait_name(label))
-                                .filter(|name| inferred_wait(name))
-                            {
+                            if let Some(name) = v.as_str().and_then(|label| {
+                                self.projects[id].entity_catalog().panel_wait(label)
+                            }) {
                                 self.result
                                     .entry(id.into())
                                     .or_default()
@@ -601,7 +632,16 @@ impl AnalysisRuntime {
                     "Expected an individual wait event name",
                 ));
             }
-            incoming.1.insert(name.to_owned());
+            // Previous Companion versions mixed ambiguous table columns with
+            // genuine wait names in this field when supplying displayed prose.
+            if !args.contains_key("panel_text") || catalog.has_wait(name) {
+                incoming.1.insert(name.to_owned());
+            }
+        }
+        for event in batch(args, "panel_wait_events")? {
+            if let Some(name) = catalog.panel_wait(&event) {
+                incoming.1.insert(name.to_owned());
+            }
         }
         if let Some(v) = args.get("panel_text") {
             let text = v
@@ -734,7 +774,29 @@ impl AnalysisRuntime {
 }
 
 pub(super) fn tool_definition() -> Value {
-    function_definition("record_discussed_entities","Retain SQL_IDs and wait events mentioned in this conversation or visible on a Companion board for the final report. Pass the project to which each mention applies. Optional panel_text is matched against its AWR catalog. Repeated entries are idempotent; a mention is not measured impact.",json!({"type":"object","additionalProperties":false,"properties":{"project_id":{"type":"string"},"sql_ids":{"type":"array","maxItems":MAX_BATCH,"items":{"type":"string"}},"wait_events":{"type":"array","maxItems":MAX_BATCH,"items":{"type":"string"}},"panel_text":{"type":"string","maxLength":MAX_PANEL_BYTES},"evidence_ref":{"type":"string","description":"An evidence payload actually expanded by the reader, scoped to this project"}},"required":["project_id"]}))
+    let strings = json!({"type":"array","maxItems":MAX_BATCH,"items":{"type":"string"}});
+    let mut spoken_waits = strings.clone();
+    spoken_waits["description"] = json!("Explicit conversational wait names. With panel_text this legacy display field accepts only catalogued waits.");
+    let mut panel_waits = strings.clone();
+    panel_waits["description"] =
+        json!("Names from Oracle wait event columns on the displayed board.");
+    function_definition(
+        "record_discussed_entities",
+        "Retain SQL_IDs and wait events mentioned in this conversation or visible on a Companion board for the final report. Pass the project to which each mention applies. Optional panel_text is matched against its AWR catalog. Repeated entries are idempotent; a mention is not measured impact.",
+        json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{
+                "project_id":{"type":"string"},
+                "sql_ids":strings,
+                "wait_events":spoken_waits,
+                "panel_wait_events":panel_waits,
+                "panel_text":{"type":"string","maxLength":MAX_PANEL_BYTES},
+                "evidence_ref":{"type":"string","description":"An evidence payload actually expanded by the reader, scoped to this project"}
+            },
+            "required":["project_id"]
+        }),
+    )
 }
 
 impl ReportEntityLinks {

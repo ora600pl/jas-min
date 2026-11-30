@@ -345,3 +345,159 @@ fn genuine_catalog_names_and_unrelated_suffixes_survive_class_annotation_removal
         assert_eq!(catalog.wait_name(input), expected);
     }
 }
+
+#[test]
+fn descriptive_board_cells_are_scanned_as_prose_and_keep_instance_scope() {
+    let work = tempfile::tempdir().unwrap();
+    let r = runtime(work.path());
+    let projects = vec![A.to_owned(), B.to_owned()];
+    let mut c = Collector {
+        result: BTreeMap::new(),
+        projects: &r.projects,
+        selected: &projects,
+    };
+    for header in [
+        "Oczekiwany wynik",
+        "Oczekiwanie",
+        "Zdarzenie",
+        "Wait",
+        "Event",
+    ] {
+        c.read(
+            A,
+            &json!({
+                "columns": ["Instance", header],
+                "rows": [
+                    [A, format!("Compare the total after {WA} across matching intervals.")],
+                    [B, "Verify the count before aggregating the amounts."],
+                    [B, "A missing detail row"],
+                    [B, format!("{WB} · tło")]
+                ]
+            }),
+            true,
+        );
+    }
+    assert_eq!(c.result[A].1, BTreeSet::from([WA.to_owned()]));
+    assert_eq!(c.result[B].1, BTreeSet::from([WB.to_owned()]));
+    c.read(
+        A,
+        &json!({
+            "columns": ["Instance", " WAIT_EVENT_NAME "],
+            "rows": [[B, "archive-only wait"]]
+        }),
+        true,
+    );
+    assert!(c.result[B].1.contains("archive-only wait"));
+    assert!(!c.result[A].1.contains("archive-only wait"));
+}
+
+#[test]
+fn report_inventory_drops_legacy_board_sentences_without_changing_the_checkpoint() {
+    let work = tempfile::tempdir().unwrap();
+    let r = runtime(work.path());
+    let id = start(&r);
+    call(
+        &r,
+        "start_audit",
+        json!({"analysis_id":id,"focus_project_id":A}),
+    );
+    let mut old = call(&r, "export_audit", json!({"analysis_id":id}))["checkpoint"].clone();
+    // A previous client may have recorded a temporary board without retaining its visual.
+    old.as_object_mut()
+        .unwrap()
+        .remove("discussion_register_version");
+    let sentence = "Compare the amounts of the two monthly summaries.";
+    old["discussed_entities"] = json!({
+        A: [[], [format!("{WA} · foreground")]],
+        B: [[], [WB, "archive-only wait", sentence]]
+    });
+    let restored = call(
+        &r,
+        "restore_audit",
+        json!({"checkpoint":old, "focus_project_id":B}),
+    );
+    let id = restored["analysis_id"].as_str().unwrap();
+    let before = call(&r, "get_audit_status", json!({"analysis_id":id}));
+    let entities = inventory(&r, id);
+    assert_eq!(entities[A].1, BTreeSet::from([WA.to_owned()]));
+    assert_eq!(
+        entities[B].1,
+        BTreeSet::from([WB.to_owned(), "archive-only wait".into()])
+    );
+    let after = call(&r, "get_audit_status", json!({"analysis_id":id}));
+    assert_eq!(
+        after["snapshot"]["revision"],
+        before["snapshot"]["revision"]
+    );
+}
+
+#[test]
+fn legacy_panel_hints_and_deliberate_wait_mentions_use_distinct_sources() {
+    let work = tempfile::tempdir().unwrap();
+    let r = runtime(work.path());
+    let id = start(&r);
+    let sentence = "The expected result is a single row.";
+    let registered = call(
+        &r,
+        "record_discussed_entities",
+        json!({
+            "analysis_id": id, "project_id": A,
+            "panel_text": format!("{WA}\n{sentence}"),
+            "wait_events": [WA, sentence]
+        }),
+    );
+    assert_eq!(registered["added"], 1);
+    call(
+        &r,
+        "record_discussed_entities",
+        json!({
+            "analysis_id": id, "project_id": B,
+            "wait_events": ["archive lookup"]
+        }),
+    );
+    call(
+        &r,
+        "record_discussed_entities",
+        json!({
+            "analysis_id": id, "project_id": B,
+            "panel_wait_events": ["second archive lookup"]
+        }),
+    );
+    let found = inventory(&r, &id);
+    assert_eq!(found[A].1, BTreeSet::from([WA.to_owned()]));
+    assert_eq!(
+        found[B].1,
+        BTreeSet::from(["archive lookup".into(), "second archive lookup".into()])
+    );
+}
+
+#[test]
+fn checkpoint_register_version_preserves_explicit_mentions_and_rejects_newer_formats() {
+    let work = tempfile::tempdir().unwrap();
+    let r = runtime(work.path());
+    let id = start(&r);
+    call(&r, "start_audit", json!({"analysis_id":id}));
+    let event = "source-specific wait.";
+    call(
+        &r,
+        "record_discussed_entities",
+        json!({"analysis_id":id, "project_id":B, "wait_events":[event]}),
+    );
+    let mut checkpoint = call(&r, "export_audit", json!({"analysis_id":id}))["checkpoint"].clone();
+    assert_eq!(checkpoint["discussion_register_version"], REGISTER_VERSION);
+    let restored = call(&r, "restore_audit", json!({"checkpoint":checkpoint}));
+    assert!(inventory(&r, restored["analysis_id"].as_str().unwrap())[B]
+        .1
+        .contains(event));
+    checkpoint["discussion_register_version"] = json!(REGISTER_VERSION + 1);
+    let sessions = r.sessions.len();
+    let result = r.call_tool(
+        "restore_audit",
+        json!({"checkpoint":checkpoint})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    assert_eq!(result.unwrap_err()["error_code"], "CHECKPOINT_VERSION");
+    assert_eq!(r.sessions.len(), sessions);
+}

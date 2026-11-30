@@ -1,5 +1,5 @@
 //! Problem-oriented public editions of a durable guided audit.
-use super::super::{ProjectData, audit_workflow::AuditState, tx_pilot::PilotKind};
+use super::super::{audit_workflow::AuditState, tx_pilot::PilotKind, ProjectData};
 use super::*;
 use std::collections::BTreeSet;
 
@@ -112,12 +112,15 @@ impl Plan {
                 &c.question,
                 &c.conclusion,
                 &c.interpretation,
-                &c.limitation,
                 &c.owner,
                 &c.next_step,
-                &c.success_metric,
             ] {
                 public_text(t, 12000)?;
+            }
+            for text in [&c.limitation, &c.success_metric] {
+                if !text.is_empty() {
+                    public_text(text, 12000)?;
+                }
             }
             if c.briefs.is_empty()
                 || c.briefs.len() > 128
@@ -692,14 +695,11 @@ fn project_labels(
     let mut next_label = 1;
     ordered_projects(session)
         .map(|project| {
-            let label = labels.get(project).cloned().unwrap_or_else(|| {
-                loop {
-                    let candidate =
-                        format!("{} {next_label}", lang.choose("Instance", "Instancja"));
-                    next_label += 1;
-                    if reserved.insert(candidate.clone()) {
-                        break candidate;
-                    }
+            let label = labels.get(project).cloned().unwrap_or_else(|| loop {
+                let candidate = format!("{} {next_label}", lang.choose("Instance", "Instancja"));
+                next_label += 1;
+                if reserved.insert(candidate.clone()) {
+                    break candidate;
                 }
             });
             (project.clone(), label)
@@ -1349,8 +1349,9 @@ pub(super) fn tools() -> Vec<Value> {
         measurement("sql_intervals",intervals,&["project_id","instance_label","sql_id","begin_snap_ids","label"]),
         measurement("board_panel",json!({"brief_id":text,"revision":rev,"panel_index":number,"title":text,"public_note":{"type":"string"}}),&["brief_id","revision","panel_index"])
     ]});
+    let optional_copy = json!({"type":"string","description":"Use an empty string to omit this section from the client chapter."});
     let chap = object(
-        json!({"id":text,"title":text,"question":text,"conclusion":text,"interpretation":text,"limitation":text,"owner":text,"next_step":text,"success_metric":text,"briefs":{"type":"array","minItems":1,"items":reference},"measurements":{"type":"array","minItems":1,"items":specs}}),
+        json!({"id":text,"title":text,"question":text,"conclusion":text,"interpretation":text,"limitation":optional_copy,"owner":text,"next_step":text,"success_metric":optional_copy,"briefs":{"type":"array","minItems":1,"items":reference},"measurements":{"type":"array","minItems":1,"items":specs}}),
         &[
             "id",
             "title",
@@ -1508,14 +1509,12 @@ mod tests {
         ] {
             let mut bad = plan.clone();
             bad["chapters"][0]["measurements"][0]["fragments"] = invalid_fragments;
-            assert!(
-                call(
-                    &r,
-                    "save_client_report_plan",
-                    json!({"analysis_id":id,"plan":bad})
-                )
-                .is_err()
-            );
+            assert!(call(
+                &r,
+                "save_client_report_plan",
+                json!({"analysis_id":id,"plan":bad})
+            )
+            .is_err());
         }
         let recommendation = json!({"rationale":"A half-open range exposes the date column directly to an index range scan.", "assumption":"The column is a DATE and the day bind is midnight in the same calendar.",
             "before":"trunc(placed_at) = :day","after":"placed_at >= :day and placed_at < :day + 1"});
@@ -1524,14 +1523,12 @@ mod tests {
             recommendation.clone();
         invalid_example["chapters"][0]["measurements"][0]["recommendation"]["before"] =
             json!("invented source fragment");
-        assert!(
-            call(
-                &r,
-                "save_client_report_plan",
-                json!({"analysis_id":id,"plan":invalid_example})
-            )
-            .is_err()
-        );
+        assert!(call(
+            &r,
+            "save_client_report_plan",
+            json!({"analysis_id":id,"plan":invalid_example})
+        )
+        .is_err());
         plan["chapters"][0]["measurements"][0]["recommendation"] = recommendation;
         call(
             &r,
@@ -1542,6 +1539,8 @@ mod tests {
         let preview = call(&r, "preview_client_report", json!({"analysis_id":id})).unwrap();
         let main = PathBuf::from(preview["index_path"].as_str().unwrap());
         let doc = fs::read_to_string(&main).unwrap();
+        assert!(doc.contains("Row counts require an execution."));
+        assert!(doc.contains("Rows inspected for the same result."));
         let cited =
             fs::read_to_string(main.parent().unwrap().join("wykresy/sql-1-1.html")).unwrap();
         let char_pos = original[..original.find("price").unwrap()].chars().count() + 1;
@@ -1561,14 +1560,12 @@ mod tests {
             assert!(page.contains(&*html_escape::encode_text(original)));
         }
         plan["chapters"][0]["measurements"][0]["sql_id"] = json!("00000000abcdf");
-        assert!(
-            call(
-                &r,
-                "save_client_report_plan",
-                json!({"analysis_id":id,"plan":plan})
-            )
-            .is_err()
-        );
+        assert!(call(
+            &r,
+            "save_client_report_plan",
+            json!({"analysis_id":id,"plan":plan})
+        )
+        .is_err());
     }
 
     #[test]
@@ -1590,7 +1587,7 @@ mod tests {
             "explanation":"The session recorded the sampled interval.","conclusion":"Use a comparable interval.","evidence_boundary":"The sample is limited to one interval.","next_step":"Compare the next interval.","evidence_refs":[evidence],
             "visual":{"title":"Observed sample","panels":[{"title":"Calls per interval","type":"table","classification":"measured","source":evidence,"columns":["Calls [count]","Sample coverage [h]"],"rows":[[10,1]]}]}});
         let saved = call(&r, "record_audit_brief", fields.clone()).unwrap();
-        let plan = json!({"title":"Workload review","introduction":"Inspect the sampled request.","chapters":[{"id":"requests","title":"Frequent requests","question":"How often do requests run?","conclusion":"Ten calls occurred in the captured interval.","interpretation":"Measure work for a comparable batch.","limitation":"One interval was sampled.","owner":"Application owner","next_step":"Measure the next batch.","success_metric":"Calls per completed batch.","briefs":[{"brief_id":"sample-sql","revision":1}],"measurements":[{"kind":"board_panel","brief_id":"sample-sql","revision":1,"panel_index":0}]}]});
+        let plan = json!({"title":"Workload review","introduction":"Inspect the sampled request.","chapters":[{"id":"requests","title":"Frequent requests","question":"How often do requests run?","conclusion":"Ten calls occurred in the captured interval.","interpretation":"Measure work for a comparable batch.","limitation":"","owner":"Application owner","next_step":"Measure the next batch.","success_metric":"","briefs":[{"brief_id":"sample-sql","revision":1}],"measurements":[{"kind":"board_panel","brief_id":"sample-sql","revision":1,"panel_index":0}]}]});
         let save_args = json!({"analysis_id":id,"plan":plan,"expected_revision":saved["snapshot"]["revision"],"operation_id":"draft-v2"});
         let planned = call(&r, "save_client_report_plan", save_args.clone()).unwrap();
         assert_eq!(
@@ -1605,6 +1602,11 @@ mod tests {
         assert_eq!(preview["files"], json!(["raport.html"]));
         let content = fs::read_to_string(preview["index_path"].as_str().unwrap()).unwrap();
         assert!(content.contains("Sample coverage [h]"));
+        assert!(
+            content.contains("Measure the next batch.") && content.contains("Application owner")
+        );
+        assert!(!content.contains("<aside class=\"boundary\">"));
+        assert_eq!(content.matches("<p class=\"assignment\">").count(), 1);
         assert!(!content.contains(evidence.as_str().unwrap()));
         assert!(!root.path().join("wydania").exists());
         let restart = open(root.path());
@@ -1678,13 +1680,11 @@ mod tests {
             call(&restart, "read_client_report_asset", asset).unwrap_err()["error_code"],
             "CLIENT_PREVIEW_STALE"
         );
-        assert!(
-            call(
-                &restart,
-                "preview_client_report",
-                json!({"analysis_id":new_id})
-            )
-            .is_err()
-        );
+        assert!(call(
+            &restart,
+            "preview_client_report",
+            json!({"analysis_id":new_id})
+        )
+        .is_err());
     }
 }

@@ -221,10 +221,12 @@ export class Companion {
   async captureBoardContent(board, noteProject) {
     const { project, project_ids } = this.state;
     const groups = panelEntitiesByProject(board, project, project_ids, noteProject);
+    const schema = this.upstreamSchemas.find(tool => tool.name === 'record_discussed_entities')?.inputSchema;
+    const waitField = schema?.properties?.panel_wait_events ? 'panel_wait_events' : 'wait_events';
     let revision;
     for (const [project_id, group] of groups) {
       if (!project_ids.includes(project_id)) throw new Error('Displayed panel references a project outside this audit.');
-      let typed = { sql_ids: [...group.sql_ids], wait_events: [...group.wait_events] };
+      let typed = { sql_ids: [...group.sql_ids], [waitField]: [...group.wait_events] };
       for (const panel_text of panelTextChunks(group.fields)) {
         const result = await this.client.call('record_discussed_entities', { analysis_id: this.analysis, project_id, panel_text, ...typed });
         typed = {};
@@ -637,8 +639,10 @@ export class Companion {
     const visual = board.panels.length > 0;
     const presentationActive = !!(current?.presentation || current?.opening_gradient);
     const activate = display && visual && !presentationActive;
-    // Supporting charts also appear in the panel's history while a custom board stays in focus.
-    if (visual && !activate && this.state.audit && this.state.discussed_entities_available) await this.captureBoardContent(board);
+    // History shows the title. Rows become visible when the reader opens the view.
+    if (visual && !activate && this.state.audit && this.state.discussed_entities_available) {
+      await this.captureBoardContent({ title: board.title });
+    }
     this.record(view, activate);
     return { view_id: view.id, displayed: activate, presentation_active: presentationActive, ...data };
   }

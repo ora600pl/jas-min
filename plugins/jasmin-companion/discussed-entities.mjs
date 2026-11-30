@@ -17,9 +17,12 @@ export function panelEntitiesByProject(board, activeProject, projects, noteProje
   for (const panel of panels) {
     const project = panel.project_id || activeProject;
     add(project, panel.title, panel.note, panel.source, panel.unit, panel.x_label, panel.text, ...(panel.columns || []));
-    const scopeColumn = panel.columns?.findIndex(name => /^(project([ _]id)?|projekt|instance|instancja|scope|zakres)$/i.test(name));
-    const sqlColumn = panel.columns?.findIndex(name => /^sql[ _]?id$/i.test(name));
-    const waitColumn = panel.columns?.findIndex(name => /^(wait( event)?( name)?|leading wait|zdarzenie oczekiwania|nazwa oczekiwania|oczekiwanie)$/i.test(name));
+    const columns = (panel.columns || []).map(column => String(column?.label ?? column).trim().replaceAll('_', ' '));
+    const scopeColumn = columns.findIndex(name => /^(project( ?id)?|projekt|instance|instancja|scope|zakres)$/i.test(name));
+    const sqlColumn = columns.findIndex(name => /^sql ?id$/i.test(name));
+    // A generic wait/oczekiwanie column can describe an expected outcome.
+    // Its cells still pass through the project catalog as ordinary panel text.
+    const waitColumn = columns.findIndex(name => /^(?:wait event(?: name)?|wait name|leading wait|zdarzenie oczekiwania|nazwa oczekiwania)$/i.test(name));
     for (const [i, row] of (panel.rows || []).entries()) {
       const label = String(row[scopeColumn] ?? '').trim().toLowerCase();
       const matches = label ? projects.filter(id => {

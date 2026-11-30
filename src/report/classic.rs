@@ -3,6 +3,7 @@ use crate::awr::{
     GetStats, HostCPU, IOStats, LoadProfile, SQLCPUTime, SQLElapsedTime, SQLGets, SQLIOTime,
     SQLReads, SegmentStats, WaitEvents, AWR,
 };
+use crate::measurements::available;
 use crate::reasonings::{
     IOStatsByFunctionSummary, LatchActivitySummary, ReportForAI, StatsSummary, Top10SegmentStats,
 };
@@ -26,7 +27,7 @@ use plotly::{BoxPlot, HeatMap, Histogram, Plot, Scatter};
 use prettytable::{format, Attr, Cell, Row, Table};
 use rayon::prelude::*;
 use regex::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -96,6 +97,19 @@ pub(crate) fn merge_correlated_sqls_to_events(
     }
 }
 
+pub(crate) fn measured_wait_events(awr: &AWR, foreground: bool) -> &[WaitEvents] {
+    let (domain, events) = if foreground {
+        ("foreground_wait_events", &awr.foreground_wait_events)
+    } else {
+        ("background_wait_events", &awr.background_wait_events)
+    };
+    if available(awr, domain, !events.is_empty()) {
+        events
+    } else {
+        &[]
+    }
+}
+
 // Generate plots for top events
 pub(crate) fn generate_events_plotfiles(
     awrs: &Vec<AWR>,
@@ -111,15 +125,13 @@ pub(crate) fn generate_events_plotfiles(
         "generate_events_plotfiles: No AWR data available."
     );
 
-    let mut hist_buckets: Vec<String> = Vec::new();
-    let mut bucket_colors: HashMap<String, String> = HashMap::new();
-    // Make colors consistent across buckets
-    let color_palette = vec![
+    let color_palette = [
         "#00E399", "#2FD900", "#E3E300", "#FFBF00", "#FF8000", "#FF4000", "#FF0000", "#B22222",
         "#8B0000", "#4B0082", "#8A2BE2", "#1E90FF",
     ];
     // Group Events by Name and by needed data (ename(db_time, total_wait, waits,histogram values by bucket, heatmap)
     let mut snap_time: Vec<String> = Vec::new();
+    #[derive(Default)]
     struct EventStats {
         pct_dbtime: Vec<Option<f64>>,
         total_wait_time_s: Vec<Option<f64>>,
@@ -129,7 +141,7 @@ pub(crate) fn generate_events_plotfiles(
     }
 
     let mut data_by_event: HashMap<String, EventStats> = HashMap::new();
-    let mut buckets_found: bool = false;
+    let mut has_events = false;
 
     for awr in awrs {
         if awr.snap_info.begin_snap_id >= *f_begin_snap && awr.snap_info.end_snap_id <= *f_end_snap
@@ -139,85 +151,56 @@ pub(crate) fn generate_events_plotfiles(
                 awr.snap_info.begin_snap_time, awr.snap_info.begin_snap_id
             ));
 
-            let events = if is_fg {
-                &awr.foreground_wait_events
-            } else {
-                &awr.background_wait_events
-            };
-
-            if events.is_empty() {
-                println!(
-                    "   WARNING: generate_events_plotfiles found empty events {}",
-                    awr.snap_info.begin_snap_id
-                );
-                continue;
-            } else {
-                if !buckets_found {
-                    // To cover buckets dynamic across db versions - Extract bucket names from the first event's histogram_ms found
-                    hist_buckets = events[0].waitevent_histogram_ms.keys().cloned().collect();
-                    // Assign colors from the palette to detected buckets
-                    for (i, bucket) in hist_buckets.iter().enumerate() {
-                        let color = color_palette.get(i % color_palette.len()).unwrap();
-                        bucket_colors.insert(bucket.clone(), color.to_string());
-                    }
-                    buckets_found = true;
-                }
-                for top_event in top_events {
-                    if let Some(event) = events.iter().find(|e| &e.event == top_event.0) {
-                        // Initilize events map
-                        let entry = data_by_event.entry(top_event.0.clone()).or_insert_with(|| {
-                            EventStats {
-                                pct_dbtime: Vec::new(),
-                                total_wait_time_s: Vec::new(),
-                                waits: Vec::new(),
-                                histogram_by_bucket: BTreeMap::new(),
-                                heatmap: Vec::new(),
-                            }
-                        });
-                        // Gather data by Event Name
-                        entry.pct_dbtime.push(Some(event.pct_dbtime));
-                        entry.total_wait_time_s.push(Some(event.total_wait_time_s));
-                        entry.waits.push(Some(event.waits));
-                        for (bucket, value) in &event.waitevent_histogram_ms {
-                            entry
-                                .histogram_by_bucket
-                                .entry(bucket.clone())
-                                .or_insert_with(Vec::new)
-                                .push(Some(*value));
-                        }
+            let events = measured_wait_events(awr, is_fg);
+            has_events |= !events.is_empty();
+            // Every selected snapshot occupies one time-axis position, including
+            // a missing event or an explicitly unavailable section.
+            for name in top_events.keys() {
+                let entry = data_by_event.entry(name.clone()).or_default();
+                let event = events.iter().find(|e| &e.event == name);
+                entry.pct_dbtime.push(event.map(|e| e.pct_dbtime));
+                entry
+                    .total_wait_time_s
+                    .push(event.map(|e| e.total_wait_time_s));
+                entry.waits.push(event.map(|e| e.waits));
+                entry
+                    .heatmap
+                    .push(event.map(|e| e.waitevent_histogram_ms.clone()));
+                if let Some(event) = event {
+                    for (bucket, value) in &event.waitevent_histogram_ms {
                         entry
-                            .heatmap
-                            .push(Some(event.waitevent_histogram_ms.clone()))
-                    } else {
-                        // Event does NOT exist in this snapshot → push gaps
-                        let entry = data_by_event.entry(top_event.0.clone()).or_insert_with(|| {
-                            EventStats {
-                                pct_dbtime: Vec::new(),
-                                total_wait_time_s: Vec::new(),
-                                waits: Vec::new(),
-                                histogram_by_bucket: BTreeMap::new(),
-                                heatmap: Vec::new(),
-                            }
-                        });
-
-                        entry.pct_dbtime.push(None);
-                        entry.total_wait_time_s.push(None);
-                        entry.waits.push(None);
-                        for vals in entry.histogram_by_bucket.values_mut() {
-                            vals.push(None);
-                        }
-                        entry.heatmap.push(None);
+                            .histogram_by_bucket
+                            .entry(bucket.clone())
+                            .or_default()
+                            .push(Some(*value));
+                    }
+                } else {
+                    for values in entry.histogram_by_bucket.values_mut() {
+                        values.push(None);
                     }
                 }
             }
         }
     }
 
+    if !has_events {
+        return;
+    }
+    // Share colors across events, even when they report different duration buckets.
+    let bucket_colors: HashMap<_, _> = data_by_event
+        .values()
+        .flat_map(|event| event.histogram_by_bucket.keys().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .zip(color_palette.into_iter().cycle())
+        .collect();
+
     // Build plots for each event and save it as separate file
     for (event, entry) in data_by_event {
         let mut plot: Plot = Plot::new();
         let event_name = format!("{}", &event);
 
+        let hist_buckets: Vec<_> = entry.histogram_by_bucket.keys().cloned().collect();
         let mut z_matrix: Vec<Vec<Option<f32>>> = Vec::new();
         for bucket in &hist_buckets {
             let row: Vec<Option<f32>> = entry
@@ -236,7 +219,7 @@ pub(crate) fn generate_events_plotfiles(
             z_matrix.push(row);
         }
 
-        let heatmap = HeatMap::new(snap_time.clone(), hist_buckets.clone(), z_matrix)
+        let heatmap = HeatMap::new(snap_time.clone(), hist_buckets, z_matrix)
             .x_axis("x1")
             .y_axis("y1")
             .hover_on_gaps(true)
@@ -295,8 +278,7 @@ pub(crate) fn generate_events_plotfiles(
 
         // Add Bar Plots for Histogram Buckets
         for (bucket, values) in &entry.histogram_by_bucket {
-            let default_color: String = "#000000".to_string(); // Store default in a variable
-            let color: &String = bucket_colors.get(bucket).unwrap_or(&default_color);
+            let color = bucket_colors[bucket];
             let bucket_name: String = format!("{}", &bucket);
 
             let ms_bucket_histogram = Histogram::new(values.clone())
@@ -306,7 +288,7 @@ pub(crate) fn generate_events_plotfiles(
                 //.n_bins_x(50) // Number of bins
                 .x_axis("x3")
                 .y_axis("y6")
-                .marker(Marker::new().color(color.clone()).opacity(0.7))
+                .marker(Marker::new().color(color).opacity(0.7))
                 .show_legend(true);
             plot.add_trace(ms_bucket_histogram);
 
@@ -318,7 +300,7 @@ pub(crate) fn generate_events_plotfiles(
                     .orientation(Orientation::Horizontal)
                     .x_axis("x3")
                     .y_axis("y7")
-                    .marker(Marker::new().color(color.clone()).opacity(0.7))
+                    .marker(Marker::new().color(color).opacity(0.7))
                     .show_legend(false);
             plot.add_trace(ms_bucket_box_plot);
         }
@@ -490,11 +472,32 @@ impl<'a> SqlChartWindow<'a> {
     fn stats(&self, sql_id: &str) -> SqlChartStats {
         let mut stats = SqlChartStats::default();
         for snap in &self.snapshots {
-            let elapsed = snap.elapsed.get(sql_id).copied();
-            let cpu = snap.awr.sql_cpu_time.get(sql_id);
-            let io = snap.awr.sql_io_time.get(sql_id);
-            let gets = snap.awr.sql_gets.get(sql_id);
-            let reads = snap.awr.sql_reads.get(sql_id);
+            let present = |domain| available(snap.awr, domain, true);
+            let elapsed = snap
+                .elapsed
+                .get(sql_id)
+                .copied()
+                .filter(|_| present("sql_elapsed_time"));
+            let cpu = snap
+                .awr
+                .sql_cpu_time
+                .get(sql_id)
+                .filter(|_| present("sql_cpu_time"));
+            let io = snap
+                .awr
+                .sql_io_time
+                .get(sql_id)
+                .filter(|_| present("sql_io_time"));
+            let gets = snap
+                .awr
+                .sql_gets
+                .get(sql_id)
+                .filter(|_| present("sql_gets"));
+            let reads = snap
+                .awr
+                .sql_reads
+                .get(sql_id)
+                .filter(|_| present("sql_reads"));
             stats
                 .ela_exec_s
                 .push(elapsed.map(|r| r.elpased_time_exec_s));

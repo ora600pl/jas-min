@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from '../server.mjs';
+import { Companion } from '../companion.mjs';
 import { panelTextChunks } from '../discussed-entities.mjs';
 
 test('discussion and transient boards are checkpointed by project before the next operation', async t => {
@@ -84,4 +85,57 @@ test('an instance label on an older comparison board scopes its row', async () =
     projects[0], projects);
   assert.ok(groups.get(projects[1]).wait_events.has('observed wait'));
   assert.ok(!groups.get(projects[0])?.wait_events.has('observed wait'));
+});
+
+test('expected outcomes remain prose while explicit wait columns retain uncharted names', async () => {
+  const project = 'project-1';
+  const expectation = 'A missing month remains in the result.';
+  const board = { panels: [
+    { columns: ['Oczekiwanie'], rows: [[expectation], ['log file sync']] },
+    { columns: ['Wait'], rows: [['The selected dates give the same totals.']] },
+    { columns: ['Wait event'], rows: [['uncharted wait']] },
+    { columns: [' WAIT_EVENT_NAME '], rows: [['archive wait']] },
+  ] };
+  for (const field of ['panel_wait_events', 'wait_events']) {
+    const companion = new Companion();
+    companion.state.project = project;
+    companion.state.project_ids = [project];
+    companion.upstreamSchemas = [{ name: 'record_discussed_entities', inputSchema: { properties: { [field]: {} } } }];
+    const calls = [];
+    companion.client = { call: async (_, args) => { calls.push(args); return {}; } };
+    await companion.captureBoardContent(board);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0][field], ['uncharted wait', 'archive wait']);
+    assert.equal(calls[0].project_id, project);
+    assert.ok(calls[0].panel_text.includes(expectation));
+    assert.ok(calls[0].panel_text.includes('log file sync'));
+    if (field === 'panel_wait_events') assert.equal(calls[0].wait_events, undefined);
+  }
+});
+
+test('query history records only its visible title until the reader opens the result', async () => {
+  const project = 'project-1';
+  const sql = '000000000000a';
+  const companion = new Companion();
+  companion.analysis = 'analysis';
+  Object.assign(companion.state, { project, project_ids: [project], audit: { current_chapter_id: 'sql', briefs: [] }, discussed_entities_available: true });
+  companion.schemas = [{ name: 'top_sqls_in_snapshot', inputSchema: { properties: {} } }];
+  const calls = [];
+  companion.client = { call: async (tool, args) => {
+    if (tool === 'top_sqls_in_snapshot') return { project_id: project, result: {
+      items: [{sql_id: sql, elapsed_time_s: 12, executions: 2}], rank_by: 'elapsed_time',
+    } };
+    assert.equal(tool, 'record_discussed_entities');
+    calls.push(args);
+    return {};
+  } };
+  const hidden = await companion.query('top_sqls_in_snapshot', {}, false);
+  assert.equal(hidden.displayed, false);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].sql_ids, []);
+  assert.ok(!calls[0].panel_text.includes(sql));
+  companion.show(hidden.view_id);
+  await companion.captureDisplayedEntities();
+  assert.deepEqual(calls[1].sql_ids, [sql]);
+  assert.equal(calls[1].project_id, project);
 });
